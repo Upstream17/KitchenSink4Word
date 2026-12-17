@@ -123,8 +123,11 @@ TOOLS: dict[str, dict[str, str]] = {
             "manuscript for blind review and restore it, and clean a manuscript for "
             "submission. To read comments or tracked changes use "
             "word_read; to make tracked edits use word_edit with track=true. "
+            "manage_comment works live on a document open in Word (add, reply, resolve, "
+            "delete) or on the closed file. "
             "resolve_revisions and prepare_for_submission can be undone only from the "
-            "automatic backup. These ops refuse a document open in Word."),
+            "automatic backup. The other ops in this group refuse a document open in "
+            "Word."),
     },
     "word_references": {
         "title": "Word References and Notes",

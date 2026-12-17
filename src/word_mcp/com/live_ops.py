@@ -1704,6 +1704,353 @@ def get_comments(path: str, author: str | None = None) -> list:
     return _run_live_list(path, "read comments", body)
 
 
+# ------------------------------------------------------------ live comments
+
+
+def _live_comment_by_id(doc, comment_id) -> object:
+    """Resolve a live comment id (Word's 1-based Comment.Index) on `doc`."""
+    try:
+        idx = int(str(comment_id).strip())
+    except (TypeError, ValueError):
+        raise WordMcpError(
+            f"comment_id must be a positive integer, got {comment_id!r}"
+        ) from None
+    if idx <= 0:
+        raise WordMcpError(
+            f"comment_id must be a positive integer, got {comment_id!r}"
+        )
+    count = int(doc.Comments.Count)
+    if idx > count:
+        err = TargetNotFound(
+            f"no comment with id {comment_id} (the open document has "
+            f"{count} comment(s))"
+        )
+        err.hint = (
+            "word_read get_comments lists the live comment ids; live ids are "
+            "Word's Comment.Index positions and can change after deletions "
+            "or saves, so read them again first."
+        )
+        raise err
+    comment = doc.Comments(idx)
+    if int(comment.Index) != idx:
+        raise TargetNotFound(
+            f"no comment with id {comment_id}; the comment at that position "
+            f"reports index {comment.Index}"
+        )
+    return comment
+
+
+def _live_comment_matches(story, find_text: str) -> list:
+    """Non-overlapping, case-sensitive literal matches in story order.
+    Each item is a Range covering the matched text. Mirrors
+    `_replace_literal`'s long-find handling: Word's Find.Text tops out near
+    255 characters, so longer anchors are found through a prefix and the
+    extended range is verified against the full anchor."""
+    if not find_text:
+        raise WordMcpError("search text cannot be empty")
+    long_find = len(find_text) > _FIND_TEXT_LIMIT
+    probe = find_text[:_FIND_PREFIX_CHARS] if long_find else find_text
+    matches = []
+    rng = story.Duplicate
+    # A generous ceiling: Find never returns overlapping matches, so the
+    # number of hits cannot exceed the probe's occurrences. The guard stops
+    # a pathological Find loop instead of spinning forever.
+    budget = _count_matches(story, probe) + 50
+    for _ in range(max(1, budget)):
+        f = rng.Find
+        f.ClearFormatting()
+        f.Text = probe
+        f.Forward = True
+        f.Wrap = _WD_FIND_STOP
+        f.MatchWildcards = False
+        f.MatchCase = True
+        if not f.Execute():
+            break
+        if long_find:
+            full_end = rng.Start + len(find_text)
+            if full_end > story.End:
+                break
+            candidate = story.Duplicate
+            candidate.SetRange(rng.Start, full_end)
+            if candidate.Text != find_text:
+                rng.SetRange(rng.End, story.End)
+                if rng.Start >= rng.End:
+                    break
+                continue
+            rng.SetRange(candidate.Start, candidate.End)
+        matches.append(story.Document.Range(rng.Start, rng.End))
+        rng.SetRange(rng.End, story.End)
+        if rng.Start >= rng.End:
+            break
+    return matches
+
+
+def _live_comment_ambiguity(find_text: str, matches: list):
+    exc = AmbiguousTarget(
+        f"search text {find_text!r} matches {len(matches)} places; pass "
+        "occurrence (1-based, document order) to pick one"
+    )
+    entries = []
+    for n, rng in enumerate(matches[:25], start=1):
+        try:
+            context = str(rng.Text).replace("\r", " ")[:120]
+        except Exception:
+            context = ""
+        entries.append({"occurrence": n, "context": context})
+    exc.matches = entries
+    return exc
+
+
+def _live_comment_signature(comment, author, *, initials=None) -> dict:
+    """Set the requested live comment author when one was asked for, and
+    report who Word actually recorded. Word's own user signs when the caller
+    named none (the same rule as tracked changes); the Office identity is
+    never changed."""
+    from ..core import authorship
+
+    requested = authorship.for_live(author)
+    if requested is not None:
+        with contextlib.suppress(Exception):
+            comment.Author = requested
+            if initials is None:
+                from ..ops.comments import _default_initials
+
+                initials = _default_initials(requested)
+            comment.Initial = initials
+    try:
+        actual = str(comment.Author or "")
+    except Exception:
+        actual = ""
+    out = {"author": actual}
+    if requested is not None and actual == requested:
+        out["author_source"] = authorship.source_of(author)
+    else:
+        out["author_source"] = "office_username"
+        if requested is not None:
+            out["author_requested"] = requested
+            out["author_note"] = (
+                "Word signed the comment with its own user name; this "
+                "server does not change the Office identity"
+            )
+    return out
+
+
+def add_comment(
+    path: str,
+    text: str,
+    *,
+    author: str | None = None,
+    anchor_text: str | None = None,
+    occurrence: int | None = None,
+    paragraph_index: int | None = None,
+    verify_text: str | None = None,
+) -> dict:
+    """Add a comment to a document open in Word.
+
+    The anchor is either literal `anchor_text` (occurrence is 1-based and
+    must be given when the text repeats) or a body `paragraph_index`
+    resolved by the caller. A paragraph-index anchor is guarded against
+    stale disk-snapshot locations by `verify_text` (see `_stale_guard`).
+
+    Unlike the file route, this edits the live document: the comment is
+    visible in Word immediately and nothing is saved; one Ctrl+Z undoes it.
+    Returns the file-mode shape {comment_id, author} (ids are Word's
+    Comment.Index positions as strings) plus author_source.
+    """
+    if not isinstance(text, str):
+        raise WordMcpError("text must be a string")
+    check_text_safe(text)
+    has_anchor = anchor_text is not None
+    has_paragraph = paragraph_index is not None
+    if has_anchor == has_paragraph:
+        raise WordMcpError(
+            "give exactly one of anchor_text or paragraph_index"
+        )
+    if has_paragraph and (
+        isinstance(paragraph_index, bool)
+        or not isinstance(paragraph_index, int)
+    ):
+        raise WordMcpError("paragraph_index must be an integer")
+    if has_anchor and not isinstance(anchor_text, str):
+        raise WordMcpError("anchor_text must be a string")
+    if occurrence is not None and (
+        isinstance(occurrence, bool) or not isinstance(occurrence, int)
+        or occurrence < 1
+    ):
+        raise WordMcpError("occurrence must be a 1-based integer")
+
+    def body(session):
+        doc = session.doc
+        if has_anchor:
+            matches = _live_comment_matches(doc.Content, anchor_text)
+            if not matches:
+                raise TargetNotFound(
+                    f"anchor text not found: {anchor_text!r}"
+                    + (
+                        f" (occurrence {occurrence}, saw 0)"
+                        if occurrence
+                        else ""
+                    )
+                )
+            if occurrence is None:
+                if len(matches) > 1:
+                    raise _live_comment_ambiguity(anchor_text, matches)
+                occurrence_used = 1
+            else:
+                occurrence_used = occurrence
+            if occurrence_used > len(matches):
+                raise TargetNotFound(
+                    f"anchor text not found: {anchor_text!r} (occurrence "
+                    f"{occurrence_used}, saw {len(matches)})"
+                )
+            rng = matches[occurrence_used - 1]
+        else:
+            paras = _body_paragraphs(doc)
+            if not 0 <= paragraph_index < len(paras):
+                raise TargetNotFound(
+                    f"paragraph {paragraph_index} out of range "
+                    f"({len(paras)} body paragraphs)"
+                )
+            _stale_guard(
+                session, paras, paragraph_index, verify_text, "add comment"
+            )
+            para_range = paras[paragraph_index].Range
+            end = (
+                para_range.End - 1
+                if para_range.End > para_range.Start
+                else para_range.End
+            )
+            rng = doc.Range(para_range.Start, end)
+            if not str(rng.Text).strip():
+                raise WordMcpError(
+                    "the resolved paragraph is empty; a comment needs text "
+                    "to attach to. Use a search selector instead."
+                )
+        comment = doc.Comments.Add(rng, text)
+        out = {"comment_id": str(comment.Index)}
+        out.update(_live_comment_signature(comment, author))
+        return out
+
+    return run_live(path, "add comment", body)
+
+
+def reply_to_comment(
+    path: str,
+    comment_id: str,
+    text: str,
+    *,
+    author: str | None = None,
+) -> dict:
+    """Thread a reply under an existing comment in the open document."""
+    if not isinstance(text, str):
+        raise WordMcpError("text must be a string")
+    check_text_safe(text)
+
+    def body(session):
+        doc = session.doc
+        parent = _live_comment_by_id(doc, comment_id)
+        parent_index = str(parent.Index)
+        # Word's COM Comment object exposes the Replies collection (a
+        # Comments collection) rather than a Reply method; adding through
+        # that collection is what marks the new comment as a reply.
+        reply = parent.Replies.Add(parent.Scope, text)
+        if reply is None:
+            raise WordMcpError(
+                "Word did not return the new reply comment; the document "
+                "may have changed"
+            )
+        out = {
+            "reply_id": str(reply.Index),
+            "parent_id": parent_index,
+        }
+        out.update(_live_comment_signature(reply, author))
+        return out
+
+    return run_live(path, "reply to comment", body)
+
+
+def resolve_comment(path: str, comment_id: str, *, done: bool = True) -> dict:
+    """Mark a live comment thread resolved, or reopen it with done=False."""
+
+    def body(session):
+        doc = session.doc
+        comment = _live_comment_by_id(doc, comment_id)
+        try:
+            comment.Done = bool(done)
+        except Exception as exc:
+            # Word refuses Done in documents still in compatibility mode 14
+            # (Word 2010): the resolved-comments feature does not exist
+            # there, and COM reports a bare "command is not available".
+            try:
+                mode = int(doc.CompatibilityMode)
+            except Exception:
+                mode = None
+            detail = f": {exc}"
+            if mode is not None and mode < 15:
+                detail = (
+                    f": this document is in compatibility mode {mode}; Word "
+                    "only lets comments be resolved in compatibility mode 15 "
+                    "(Word 2013) or newer. Convert the document to the "
+                    "current .docx format in Word, then retry"
+                )
+            raise WordMcpError(
+                f"Word refused to {'resolve' if done else 'reopen'} comment "
+                f"{comment_id}{detail}"
+            ) from exc
+        return {
+            "comment_id": str(comment.Index),
+            "resolved": bool(comment.Done),
+        }
+
+    return run_live(path, "resolve comment", body)
+
+
+def delete_comment(path: str, comment_id: str) -> dict:
+    """Delete a live comment and its replies, in Word's document."""
+
+    def body(session):
+        doc = session.doc
+        root = _live_comment_by_id(doc, comment_id)
+        root_index = int(root.Index)
+        before = int(doc.Comments.Count)
+        children: dict[int, list[int]] = {}
+        for i in range(1, before + 1):
+            c = doc.Comments(i)
+            try:
+                ancestor = c.Ancestor
+                if ancestor is not None:
+                    children.setdefault(int(ancestor.Index), []).append(i)
+            except Exception:
+                continue
+        doomed = []
+        frontier = [root_index]
+        seen = set()
+        while frontier:
+            idx = frontier.pop()
+            if idx in seen:
+                continue
+            seen.add(idx)
+            doomed.append(idx)
+            frontier.extend(children.get(idx, []))
+        doomed.sort(reverse=True)
+        deleted = []
+        for idx in doomed:
+            if idx > int(doc.Comments.Count):
+                continue
+            doc.Comments(idx).Delete()
+            deleted.append(idx)
+        removed = before - int(doc.Comments.Count)
+        return {
+            "deleted_comments": [str(i) for i in sorted(deleted)],
+            # Word removes its comment markers together with each comment.
+            # COM does not expose a marker count; each comment has three
+            # markers (range start, range end, reference) in the file layer.
+            "body_markers_removed": removed * 3,
+        }
+
+    return run_live(path, "delete comment", body)
+
+
 def replace_paragraph_text(
     path: str, index: int, new_text: str, expect: str | None = None,
     verify_text: str | None = None,
@@ -2431,7 +2778,8 @@ def _apply_char_formatting(rng, fmt: dict):
 # shape + "live": true, list-shaped reads stay flat lists):
 #   get_document_info, get_text, get_outline, find_text, word_count,
 #   get_comments, search_and_replace, insert_paragraphs, delete_paragraphs,
-#   replace_paragraph_text, format_text, set_cells
+#   replace_paragraph_text, format_text, set_cells, manage_comment (add,
+#   reply, resolve, delete)
 # LIVE-ONLY: live_insert_at_cursor, live_scroll_to, live_set_track_changes,
 #   word_live_repair (+ the com_* bridge tools, which run their own
 #   invisible instance or message the user's).
@@ -2448,8 +2796,8 @@ def _apply_char_formatting(rng, fmt: dict):
 #     (Shapes.TextFrame), list_form_fields (FormFields/ContentControls),
 #     word_count_with_exclusions (Range arithmetic, laborious but possible)
 #   mutating: apply_style/set_paragraph_format (Paragraph.Style/Format),
-#     add_comment/reply/resolve/delete (Comments), accept/reject_revisions
-#     (Revisions), insert/delete_rows/columns (Table.Rows/Columns),
+#     accept/reject_revisions (Revisions), insert/delete_rows/columns
+#     (Table.Rows/Columns),
 #     add_heading/add_page_break (insert + style), change_case
 #     (Range.Case), format_cells (Cell.Range.Font)
 #

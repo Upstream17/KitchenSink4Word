@@ -256,10 +256,14 @@ def undo_group(app, name: str, doc=None):
     started = False
     if doc is not None:
         try:
-            if app.ActiveDocument.FullName.lower() != doc.FullName.lower():
-                yield False
-                return
+            active = app.ActiveDocument.FullName.lower() == doc.FullName.lower()
         except Exception:
+            active = False
+        # Yield outside the try: an exception raised by the caller's body
+        # must propagate as itself, not be caught as an ActiveDocument probe
+        # failure and re-yielded (which turns every error into "generator
+        # didn't stop after throw()").
+        if not active:
             yield False
             return
     try:

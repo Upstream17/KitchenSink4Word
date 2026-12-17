@@ -4432,6 +4432,7 @@ def manage_comment(
     location: dict | None = None,
     done: bool = True,
     backup: bool = True,
+    live: Live = "auto",
 ) -> dict:
     """Comment lifecycle in one tool. action='add' places a new comment:
     text, author (leave it out to sign with the user's own Office name, or
@@ -4452,16 +4453,13 @@ def manage_comment(
     get_comments before replying to, resolving or deleting a comment
     after Word has saved the file.
     Auto-backup: prev/anchor slots in .ks4w-backups (backup=False skips
-    rotation only); atomic validated save. Refuses documents open in Word.
+    rotation only); atomic validated save. Open in Word, edits run live
+    (immediate, unsaved, Ctrl+Z undoable; ids are Comment.Index);
+    live='off' refuses, live='force' uses the running Word.
     """
     actions = ("add", "reply", "resolve", "delete")
     if action not in actions:
         raise WordMcpError(f"action must be one of {list(actions)}")
-    # a named author signs as given (an email address never does); otherwise
-    # the default identity (the user's own name and Office initials, or the
-    # assistant label).
-    signer, own_initials, author_source = _authorship.signer(author)
-    initials = None if author_source == _authorship.EXPLICIT else own_initials
     if action == "add":
         if text is None:
             raise WordMcpError("action='add' requires text")
@@ -4470,45 +4468,107 @@ def manage_comment(
                 "action='add' requires a location object choosing the "
                 "anchored range"
             )
-        return _with_author_source(_edit(
-            file_path,
-            lambda pkg: _cm.add_comment(
-                pkg, text=text, author=signer, initials=initials,
-                **_anchor_kwargs(pkg, location),
-            ),
-            backup=backup,
-        ), author_source)
-    if location is not None:
-        raise WordMcpError(
-            f"location applies to action='add' only, not {action!r}"
-        )
-    if comment_id is None:
-        raise WordMcpError(
-            f"action={action!r} requires comment_id (from get_comments)"
-        )
-    if action == "reply":
-        if text is None:
+    else:
+        if location is not None:
+            raise WordMcpError(
+                f"location applies to action='add' only, not {action!r}"
+            )
+        if comment_id is None:
+            raise WordMcpError(
+                f"action={action!r} requires comment_id (from get_comments)"
+            )
+        if action == "reply" and text is None:
             raise WordMcpError("action='reply' requires text")
-        return _with_author_source(_edit(
-            file_path,
-            lambda pkg: _cm.reply_to_comment(
-                pkg, comment_id=comment_id, text=text, author=signer,
-                initials=initials,
-            ),
-            backup=backup,
-        ), author_source)
-    if action == "resolve":
+
+    def _file_call() -> dict:
+        # a named author signs as given (an email address never does);
+        # otherwise the default identity (the user's own name and Office
+        # initials, or the assistant label).
+        signer, own_initials, author_source = _authorship.signer(author)
+        initials = (
+            None if author_source == _authorship.EXPLICIT else own_initials
+        )
+        if action == "add":
+            return _with_author_source(_edit(
+                file_path,
+                lambda pkg: _cm.add_comment(
+                    pkg, text=text, author=signer, initials=initials,
+                    **_anchor_kwargs(pkg, location),
+                ),
+                backup=backup,
+            ), author_source)
+        if action == "reply":
+            return _with_author_source(_edit(
+                file_path,
+                lambda pkg: _cm.reply_to_comment(
+                    pkg, comment_id=comment_id, text=text, author=signer,
+                    initials=initials,
+                ),
+                backup=backup,
+            ), author_source)
+        if action == "resolve":
+            return _edit(
+                file_path,
+                lambda pkg: _cm.resolve_comment(pkg, comment_id=comment_id,
+                                                done=done),
+                backup=backup,
+            )
         return _edit(
             file_path,
-            lambda pkg: _cm.resolve_comment(pkg, comment_id=comment_id,
-                                            done=done),
+            lambda pkg: _cm.delete_comment(pkg, comment_id=comment_id),
             backup=backup,
         )
-    return _edit(
-        file_path,
-        lambda pkg: _cm.delete_comment(pkg, comment_id=comment_id),
-        backup=backup,
-    )
+
+    def _live_call() -> dict:
+        from .com import live_ops as _lo
+
+        if action == "add":
+            if not isinstance(location, dict):
+                raise WordMcpError(
+                    "location must be an object with exactly one selector "
+                    "key (paragraph, after_heading, outline, bookmark, "
+                    "search, anchor, cursor) plus optional 'position'"
+                )
+            if location.get("position", "after") != "after":
+                raise WordMcpError(
+                    "a comment anchors on matched text; only position "
+                    "'after' (the default) is supported"
+                )
+            search = location.get("search")
+            if (
+                isinstance(search, dict)
+                and set(location) <= {"search", "position"}
+                and set(search) <= {"text", "occurrence"}
+            ):
+                if "text" not in search or not isinstance(
+                    search["text"], str
+                ):
+                    raise WordMcpError(
+                        'search selector requires text, like {"search": '
+                        '{"text": "specific text", "occurrence": 1}}'
+                    )
+                return _lo.add_comment(
+                    file_path, text, author=author,
+                    anchor_text=search["text"],
+                    occurrence=search.get("occurrence"),
+                )
+            resolved, verify = _resolve_for_live_verified(
+                file_path, location
+            )
+            return _lo.add_comment(
+                file_path, text, author=author,
+                paragraph_index=resolved.paragraph_index,
+                verify_text=verify,
+            )
+        if action == "reply":
+            return _lo.reply_to_comment(
+                file_path, comment_id, text, author=author
+            )
+        if action == "resolve":
+            return _lo.resolve_comment(file_path, comment_id, done=done)
+        return _lo.delete_comment(file_path, comment_id)
+
+    return _route_live(live, _file_call, _live_call, backup=backup)
 
 
 @_op

@@ -1,5 +1,12 @@
 # Changelog
 
+### Unreleased — live comment authoring (fork)
+
+- **`word_review manage_comment` works live on a document open in Word.** `add` anchors on a case-sensitive search occurrence or on another location selector resolved against the saved file and verified against the live paragraph; `reply` uses Word's `Comment.Replies.Add`; `resolve`/`reopen` sets `Comment.Done`; `delete` removes the comment and its replies. Live ids are Word's `Comment.Index` positions and change after deletions and saves. Live edits are immediate, unsaved, and one Ctrl+Z undoes an edit; the live route reports `backup: false` instead of pretending a file backup exists. Closed-file behaviour is unchanged.
+- **Resolving needs compatibility mode 15 or newer.** Word refuses `Comment.Done = True` in compatibility mode 14; the live tool now reports that clearly instead of misclassifying the error as document protection.
+- **Fixed an `undo_group` error-masking bug.** When the target document was not Word's active document, an exception raised by the operation body was caught by the `ActiveDocument` probe and replaced by `RuntimeError: generator didn't stop after throw()`. The probe now runs before yielding, so the original error propagates.
+- **Tests:** `tests/unit/test_live_comments.py` (fakes, no Word required) and `scripts/live_comment_check.py` for an open document the user names on the command line.
+
 ### 3.0.1
 
 This release fixes a redaction gap and a few results that were reported as done when they were not. No setting changes. A few saved calls answer differently: a redaction that leaves anything behind now answers `REDACTION_INCOMPLETE` instead of ok, a literal target that also occurs inside a longer word asks for `whole_word`, compare signs with your name instead of "Compare", and `get_tracked_changes`, `find_text` and `word_count` return shorter answers by default. Where a saved call can still get the old answer, its item says what to pass.

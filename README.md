@@ -137,6 +137,7 @@ Which operations work on a document that is open in Word. Dual-mode operations a
 | `find_text` | plain queries, 500-match cap; formatting mode and include_textboxes file-mode only |
 | `format_text` | formatting mode routes live; case mode file-mode only (live='force' refuses); range={} locations run the snapshot staleness guard |
 | `get_comments` | same shape |
+| `manage_comment` | add/reply/resolve/delete live in the open document; live ids are Word's Comment.Index positions; search anchors are case-sensitive; resolving needs Word 2013+ compatibility mode (older documents get a clear refusal); live edits are immediate and unsaved, with no file backup |
 | `get_document_info` | same key names; adds words/track_revisions, omits part list |
 | `get_outline` | same flat-list shape |
 | `get_text` | body shape identical; include_textboxes/textbox modes file-mode only |
